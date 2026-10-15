@@ -5,6 +5,7 @@ runtime, threads, runs or models.
 """
 
 from actant.infra.sandbox.access import SandboxAccess
+from actant.infra.sandbox.asks import AskError, AskHandler, ask, ask_sync, asking, serving
 from actant.infra.sandbox.base import (
     ArtifactRef,
     ArtifactSink,
@@ -36,6 +37,8 @@ from actant.infra.sandbox.service import (
 __all__ = [
     "ArtifactRef",
     "ArtifactSink",
+    "AskError",
+    "AskHandler",
     "Backend",
     "Endpoint",
     "Entry",
@@ -55,7 +58,11 @@ __all__ = [
     "ServiceConfig",
     "Storage",
     "StorageStatus",
+    "ask",
+    "ask_sync",
+    "asking",
     "call_host",
     "host_function",
     "on_host",
+    "serving",
 ]

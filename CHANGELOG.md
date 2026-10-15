@@ -4,6 +4,18 @@ Notable user-facing changes to Actant are recorded here. Internal refactors,
 tests, and documentation-only edits may be omitted unless they materially
 affect users.
 
+## Unreleased
+
+- Asks: code in a sandbox has its caller run what only the caller may, such as an API call
+  with keys the sandbox must never hold. `actant.infra.sandbox.ask(name, args)` (`ask_sync` from a
+  thread or subprocess) posts JSON to the host (`POST /v1/ask`, with `ACTANT_ASK_TOKEN`, which
+  authorizes nothing else); a caller serving `name` takes it (`POST /v1/asks`), runs its
+  handler and answers (`POST /v1/answer`). `SandboxRunner`, `RemoteRunner` and `call_host`
+  take `asks={name: handler}` and serve them while their calls run; `serving(endpoint,
+  handlers)` serves them for a block. An ask no caller answers within its `timeout_s` fails.
+- The host sets `ACTANT_ASK_URL` and `ACTANT_ASK_TOKEN` in its environment once it listens;
+  `script_env()` always drops both.
+
 ## 0.43.0
 
 - Breaking: the infrastructure the agent runtime runs on moves under `actant.infra`, and nothing there imports the agent layer (`actant.llm`, `actant.tools`, `actant.runtime`). Imports change; behaviour, workflow and activity names, and the database schema do not.
