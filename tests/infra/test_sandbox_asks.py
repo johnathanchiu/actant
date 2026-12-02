@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from collections.abc import AsyncIterator
 from http import HTTPStatus
@@ -13,8 +14,8 @@ from typing import Any
 import pytest
 
 from actant.infra.sandbox import AskHandler, AskServer, LocalSandbox, LocalSandboxProvider
-from actant.infra.sandbox import SandboxRunner, SandboxSpec, host
-from actant.infra.sandbox.protocol import CallResponse, Route
+from actant.infra.sandbox import Endpoint, SandboxRunner, SandboxSpec, asks, host
+from actant.infra.sandbox.protocol import Ask, CallResponse, Route
 
 TESTS = str(Path(__file__).parent)
 
@@ -131,6 +132,60 @@ async def test_closing_leaves_no_task_and_a_later_server_takes_the_asks(
     async with AskServer(sandbox, ASKS):
         again = await _call(sandbox, "here", name="double", n=3)
     assert json.loads(again.text) == {"twice": 6}, again
+
+
+@pytest.fixture
+def quick_giving_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(asks, "UNREACHABLE_S", 0.5)
+    monkeypatch.setattr(asks, "POLL_BACKOFF_S", 0.05)
+
+
+async def _listen(served: host.Host, port: int = 0) -> asyncio.Server:
+    return await asyncio.start_server(served.connection, "127.0.0.1", port)
+
+
+async def _hang_up(served: host.Host, server: asyncio.Server) -> None:
+    server.close()
+    for writer in list(served.writers):
+        writer.close()
+    await server.wait_closed()
+
+
+@pytest.mark.usefixtures("quick_giving_up")
+async def test_a_host_gone_for_good_stops_serving_once(caplog: pytest.LogCaptureFixture) -> None:
+    served = host.Host({})
+    listening = await _listen(served)
+    before = asyncio.all_tasks()
+    server = AskServer(Endpoint(f"http://127.0.0.1:{listening.sockets[0].getsockname()[1]}"), ASKS)
+    await server.start()
+    assert server.serving
+    await _hang_up(served, listening)
+    with caplog.at_level(logging.WARNING, logger=asks.__name__):
+        for _ in range(40):
+            if not server.serving:
+                break
+            await asyncio.sleep(0.05)
+    assert not server.serving
+    assert [r.levelname for r in caplog.records] == ["WARNING", "ERROR"]
+    assert "stopped serving" in caplog.records[-1].getMessage()
+    await server.aclose()  # still clean after the stop
+    assert asyncio.all_tasks() == before
+
+
+@pytest.mark.usefixtures("quick_giving_up")
+async def test_a_brief_outage_recovers_and_keeps_serving() -> None:
+    served = host.Host({})
+    listening = await _listen(served)
+    port = listening.sockets[0].getsockname()[1]
+    async with AskServer(Endpoint(f"http://127.0.0.1:{port}"), ASKS) as server:
+        await asyncio.sleep(0.1)
+        await _hang_up(served, listening)
+        await asyncio.sleep(0.2)  # shorter than UNREACHABLE_S
+        listening = await _listen(served, port)
+        answer = await served.ask(Ask(name="double", args={"n": 2}, timeout_s=5))
+        assert answer.value == {"twice": 4}, answer
+        assert server.serving
+    await _hang_up(served, listening)
 
 
 async def test_scripts_never_get_the_asks_address(sandbox: LocalSandbox) -> None:

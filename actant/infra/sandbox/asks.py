@@ -61,6 +61,8 @@ POLL_WAIT_S = 20.0
 POLL_BACKOFF_S = 30.0
 #: How long a closing :class:`AskServer` lets the asks it took finish and be answered.
 DRAIN_S = 30.0
+#: How long the host may stay unreachable before an :class:`AskServer` stops serving.
+UNREACHABLE_S = 180.0
 #: How long a handler cancelled on close has to tell its asker so.
 STOPPED_ANSWER_S = 5.0
 
@@ -153,6 +155,9 @@ class AskServer:
     between calls, or by work the sandbox runs in the background, are answered too. Several
     servers may serve one sandbox; each ask goes to one serving its name.
 
+    It stops by itself, with one error log, once the sandbox has no endpoint or its host has
+    been unreachable for ``UNREACHABLE_S``; :attr:`serving` says whether it still polls.
+
     Closing stops polling, gives the asks already taken ``drain_s`` to be answered, then
     cancels what is left, answering each with an error (within ``STOPPED_ANSWER_S``)."""
 
@@ -174,6 +179,11 @@ class AskServer:
         self._answering: set[asyncio.Task[None]] = set()
         self._http = httpx.AsyncClient(trust_env=False)
 
+    @property
+    def serving(self) -> bool:
+        """Whether it is polling: started, not closed, and not stopped by an unreachable host."""
+        return self._poll is not None and not self._poll.done()
+
     async def __aenter__(self) -> Self:
         await self.start()
         return self
@@ -185,6 +195,8 @@ class AskServer:
         if self._poll is not None or self._http.is_closed:
             raise RuntimeError("an AskServer starts once")
         endpoint = await self._endpoint(refresh=False)
+        if endpoint is None:
+            raise ValueError("this sandbox serves no services, so takes no asks")
         self._poll = asyncio.create_task(self._polling(endpoint))
 
     async def aclose(self) -> None:
@@ -200,17 +212,16 @@ class AskServer:
             await asyncio.gather(*late, return_exceptions=True)
         await self._http.aclose()
 
-    async def _endpoint(self, *, refresh: bool) -> Endpoint:
+    async def _endpoint(self, *, refresh: bool) -> Endpoint | None:
         if isinstance(self.target, Endpoint):
             return self.target
-        endpoint = await self.target.endpoint(refresh=refresh)
-        if endpoint is None:
-            raise ValueError(f"sandbox {self.target.id} serves no services, so takes no asks")
-        return endpoint
+        return await self.target.endpoint(refresh=refresh)
 
     async def _polling(self, endpoint: Endpoint) -> None:
         body = AsksRequest(names=sorted(self.handlers), wait_s=POLL_WAIT_S).model_dump_json()
+        loop = asyncio.get_running_loop()
         failures = 0
+        down_since: float | None = None
         while True:
             url = endpoint.url.rstrip("/")
             headers = {Header.CONTENT_TYPE: "application/json", **endpoint.headers}
@@ -219,16 +230,30 @@ class AskServer:
                     url + Route.ASKS, content=body, headers=headers, timeout=POLL_WAIT_S + SLACK_S
                 )
                 if response.status_code == HTTPStatus.UNAUTHORIZED:
-                    endpoint = await self._endpoint(refresh=True)
+                    refreshed = await self._endpoint(refresh=True)
+                    if refreshed is None:
+                        logger.error("stopped serving asks at %s: the sandbox has no host", url)
+                        return
+                    endpoint = refreshed
                 if response.status_code != HTTPStatus.OK:
                     raise ValueError(f"HTTP {response.status_code}: {response.content[-500:]!r}")
                 taken = Asks.model_validate_json(response.content).asks
-            except Exception as error:  # noqa: BLE001 -- a failed poll backs off, never ends serving
+            except Exception as error:  # noqa: BLE001 -- a failed poll backs off and retries
                 failures += 1
-                logger.warning("polling %s for asks failed (%d): %s", url, failures, error)
+                if down_since is None:
+                    down_since = loop.time()
+                    logger.warning("polling %s for asks failed, retrying: %s", url, error)
+                elif loop.time() - down_since >= UNREACHABLE_S:
+                    logger.error(
+                        "stopped serving asks at %s: unreachable for %g s: %s",
+                        url,
+                        UNREACHABLE_S,
+                        error,
+                    )
+                    return
                 await asyncio.sleep(min(POLL_BACKOFF_S, 2.0**failures))
                 continue
-            failures = 0
+            failures, down_since = 0, None
             for one in taken:
                 task = asyncio.create_task(self._run(url, headers, one))
                 self._answering.add(task)
