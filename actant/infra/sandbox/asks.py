@@ -14,7 +14,10 @@ under that name, where its keys are, and returns JSON::
 
 The host relays them. An :class:`AskServer` polls the host while it is open and answers
 what it takes, whether or not a call is running. Each ask goes to one server serving its
-name; one no server answers within its ``timeout_s`` fails.
+name; one no server answers within its ``timeout_s`` fails. Known limit: an ask the host
+hands to a poll just as its server closes may be lost (the host skips polls whose connection
+it has seen close, which a proxy in between may hide) and then times out on the asker's side;
+this happens only while a caller lets go of the sandbox.
 
 The sandbox reaches the host at ``ACTANT_ASK_URL`` with ``ACTANT_ASK_TOKEN``, which the host
 sets in its own environment once it listens: its services, their worker processes and their
@@ -58,6 +61,8 @@ POLL_WAIT_S = 20.0
 POLL_BACKOFF_S = 30.0
 #: How long a closing :class:`AskServer` lets the asks it took finish and be answered.
 DRAIN_S = 30.0
+#: How long a handler cancelled on close has to tell its asker so.
+STOPPED_ANSWER_S = 5.0
 
 #: Runs one ask: its ``args``, and the JSON value to answer with.
 AskHandler = Callable[[dict[str, Any]], Awaitable[Any]]
@@ -149,7 +154,7 @@ class AskServer:
     servers may serve one sandbox; each ask goes to one serving its name.
 
     Closing stops polling, gives the asks already taken ``drain_s`` to be answered, then
-    cancels what is left (their askers time out)."""
+    cancels what is left, answering each with an error (within ``STOPPED_ANSWER_S``)."""
 
     def __init__(
         self,
@@ -230,20 +235,32 @@ class AskServer:
                 task.add_done_callback(self._answering.discard)
 
     async def _run(self, url: str, headers: Mapping[str, str], one: Ask) -> None:
-        import httpx
-
         handler = self.handlers.get(one.name)
         try:
             if handler is None:
                 raise LookupError(f"this caller serves no ask {one.name!r}")
-            body = AskAnswer(ask_id=one.ask_id, value=await handler(one.args)).model_dump_json()
+            answer = AskAnswer(ask_id=one.ask_id, value=await handler(one.args))
+        except (
+            asyncio.CancelledError
+        ):  # closed past drain_s: fail the asker now, not at its timeout
+            stopped = AskAnswer(ask_id=one.ask_id, error="AskError: the caller stopped serving")
+            await self._answer(url, headers, one, stopped, STOPPED_ANSWER_S)
+            raise
         except Exception as error:  # noqa: BLE001 -- the asker gets the failure, serving goes on
-            body = AskAnswer(
-                ask_id=one.ask_id, error=f"{type(error).__name__}: {error}"
-            ).model_dump_json()
+            answer = AskAnswer(ask_id=one.ask_id, error=f"{type(error).__name__}: {error}")
+        await self._answer(url, headers, one, answer, SLACK_S)
+
+    async def _answer(
+        self, url: str, headers: Mapping[str, str], one: Ask, answer: AskAnswer, timeout: float
+    ) -> None:
+        import httpx
+
         try:
             await self._http.post(
-                url + Route.ANSWER, content=body, headers=dict(headers), timeout=SLACK_S
+                url + Route.ANSWER,
+                content=answer.model_dump_json(),
+                headers=dict(headers),
+                timeout=timeout,
             )
         except (httpx.HTTPError, OSError) as error:  # the asker times out instead
             logger.warning("answering ask %s (%s) failed: %s", one.ask_id, one.name, error)

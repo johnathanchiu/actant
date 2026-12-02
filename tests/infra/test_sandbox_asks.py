@@ -93,7 +93,9 @@ async def test_closing_lets_a_taken_ask_finish_within_its_bound(sandbox: LocalSa
     assert json.loads((await asking).text) == {"twice": 14}
 
 
-async def test_closing_cancels_a_handler_past_its_bound(sandbox: LocalSandbox) -> None:
+async def test_closing_cancels_a_handler_past_its_bound_and_fails_its_asker(
+    sandbox: LocalSandbox,
+) -> None:
     started, cancelled = asyncio.Event(), asyncio.Event()
 
     async def stuck(args: dict[str, Any]) -> None:
@@ -114,7 +116,8 @@ async def test_closing_cancels_a_handler_past_its_bound(sandbox: LocalSandbox) -
     assert time.monotonic() - began < 2
     assert cancelled.is_set()
     assert asyncio.all_tasks() - before == {asking}  # no poll or handler left behind
-    asking.cancel()
+    stopped = await asyncio.wait_for(asking, 2)  # told now, not at its own timeout
+    assert stopped.error and "the caller stopped serving" in stopped.error
 
 
 async def test_closing_leaves_no_task_and_a_later_server_takes_the_asks(
