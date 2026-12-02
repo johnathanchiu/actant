@@ -77,7 +77,7 @@ import sys
 import threading
 import time
 import traceback
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.client import HTTPConnection, HTTPSConnection
@@ -558,8 +558,10 @@ class Host:
             self.asked.pop(ask.ask_id, None)
             self.untaken.pop(ask.ask_id, None)
 
-    async def take(self, request: AsksRequest) -> Asks:
-        """The untaken asks named in ``request``, or the first to come within its wait."""
+    async def take(self, request: AsksRequest, gone: Callable[[], bool] = lambda: False) -> Asks:
+        """The untaken asks named in ``request``, or the first to come within its wait.
+        Nothing once the poller is ``gone``: a caller that stopped serving closes its poll,
+        and the asks stay for another."""
         names = frozenset(request.names)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + request.wait_s
@@ -567,6 +569,8 @@ class Host:
             while True:
                 found = [a for a in self.untaken.values() if a.ask.name in names]
                 left = deadline - loop.time()
+                if gone():
+                    return Asks()
                 if found or left <= 0:
                     break
                 with contextlib.suppress(TimeoutError):
@@ -744,16 +748,22 @@ class Host:
             await self.shutdown()
             return HTTPStatus.OK, CallResponse(text="stopped"), True
         if path in (Route.ASK, Route.ASKS, Route.ANSWER):
-            return *(await self.relay(path, body)), close
+            return *(await self.relay(path, body, reader)), close
         return *(await self.route(body)), close
 
-    async def relay(self, path: str, body: bytes) -> tuple[HTTPStatus, BaseModel]:
+    async def relay(
+        self, path: str, body: bytes, reader: asyncio.StreamReader
+    ) -> tuple[HTTPStatus, BaseModel]:
         """An ask from the sandbox, a caller's poll for asks, or a caller's answer."""
         try:
             if path == Route.ASK:
                 return HTTPStatus.OK, await self.ask(Ask.model_validate_json(body))
             if path == Route.ASKS:
-                return HTTPStatus.OK, await self.take(AsksRequest.model_validate_json(body))
+                # a poller sends nothing until answered: EOF or a reset means it left
+                def gone() -> bool:
+                    return reader.at_eof() or reader.exception() is not None
+
+                return HTTPStatus.OK, await self.take(AsksRequest.model_validate_json(body), gone)
             return HTTPStatus.OK, self.answer(AskAnswer.model_validate_json(body))
         except ValidationError as error:
             return HTTPStatus.BAD_REQUEST, CallResponse(error=f"bad {path} request: {error}")

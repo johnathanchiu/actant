@@ -420,27 +420,29 @@ the services' package installed.
 Keys a sandbox's code must never read stay with the caller: code in the sandbox
 asks for what needs them, and the caller runs it.
 `await actant.infra.sandbox.ask(name, args)` (or `ask_sync` from a thread or a
-subprocess) sends JSON `args` to the host, which hands the ask to a caller serving `name`; the caller's handler runs
-where its keys are and its JSON value comes back. A runner given `asks` serves
-them while its calls run:
+subprocess) sends JSON `args` to the host, which hands the ask to a caller serving
+`name`; the caller's handler runs where its keys are and its JSON value comes back.
+The caller serves asks with an `AskServer` for as long as it holds the sandbox, so
+asks made between calls or by background work are answered too:
 
 ```python
 async def segment(args: dict) -> list[dict]:
     return await sam(base64.b64decode(args["image"]), args["words"])  # the caller's keys
 
 
-runner = SandboxRunner("tools", asks={"segment": segment})
+async with AskServer(sandbox, {"segment": segment}):
+    await runner.call("detect", {"path": "room.jpg"}, key=key, sandbox=sandbox)
 
 # in the sandbox, anywhere under the host
 found = await ask("segment", {"image": b64, "words": ["chair"]})
 ```
 
-Each ask goes to one caller; one no caller answers within its `timeout_s`
-(default 900) fails with `AskError`, as does one whose handler raised. Runners in
-one process share one poll per host and handler mapping, so pass the same
-mapping. The host sets `ACTANT_ASK_URL` and `ACTANT_ASK_TOKEN` in its own
-environment for its services and their subprocesses; `script_env()` drops both,
-and the token only asks.
+Each ask goes to one server serving its name; one no server answers within its
+`timeout_s` (default 900) fails with `AskError`, as does one whose handler raised.
+Closing the server stops polling, gives handlers already running `drain_s`
+(default 30) to answer, then cancels them. The host sets `ACTANT_ASK_URL` and
+`ACTANT_ASK_TOKEN` in its own environment for its services and their subprocesses;
+`script_env()` drops both, and the token only asks.
 
 Storage pushes never fail or stall a run. The host pushes after calls and every
 `SandboxSpec.sync_interval_s` (default 60) while completed calls are unpushed,

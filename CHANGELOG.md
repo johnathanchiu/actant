@@ -10,9 +10,10 @@ affect users.
   with keys the sandbox must never hold. `actant.infra.sandbox.ask(name, args)` (`ask_sync` from a
   thread or subprocess) posts JSON to the host (`POST /v1/ask`, with `ACTANT_ASK_TOKEN`, which
   authorizes nothing else); a caller serving `name` takes it (`POST /v1/asks`), runs its
-  handler and answers (`POST /v1/answer`). `SandboxRunner`, `RemoteRunner` and `call_host`
-  take `asks={name: handler}` and serve them while their calls run; `serving(endpoint,
-  handlers)` serves them for a block. An ask no caller answers within its `timeout_s` fails.
+  handler and answers (`POST /v1/answer`). `AskServer(sandbox, handlers)`
+  serves asks for as long as it is open, between calls too; closing it stops polling and
+  gives running handlers `drain_s` (default 30) to answer. An ask no caller answers within
+  its `timeout_s` fails.
 - The host sets `ACTANT_ASK_URL` and `ACTANT_ASK_TOKEN` in its environment once it listens;
   `script_env()` always drops both.
 

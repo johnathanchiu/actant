@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
-from http import HTTPStatus
+import time
 from collections.abc import AsyncIterator
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from actant.infra.sandbox import AskHandler, LocalSandbox, LocalSandboxProvider, SandboxSpec
-from actant.infra.sandbox import SandboxRunner, host
+from actant.infra.sandbox import AskHandler, AskServer, LocalSandbox, LocalSandboxProvider
+from actant.infra.sandbox import SandboxRunner, SandboxSpec, host
 from actant.infra.sandbox.protocol import CallResponse, Route
 
 TESTS = str(Path(__file__).parent)
@@ -37,10 +39,8 @@ async def sandbox(tmp_path: Path) -> AsyncIterator[LocalSandbox]:
     await opened.close()
 
 
-async def _call(
-    sandbox: LocalSandbox, method: str, asks: dict[str, AskHandler] | None, **args: Any
-) -> CallResponse:
-    async with SandboxRunner("asker", asks=asks) as runner:
+async def _call(sandbox: LocalSandbox, method: str, **args: Any) -> CallResponse:
+    async with SandboxRunner("asker") as runner:
         return await runner.call(method, args, key="k", sandbox=sandbox)
 
 
@@ -48,21 +48,90 @@ async def _call(
 async def test_the_caller_answers_from_wherever_the_sandbox_asks(
     sandbox: LocalSandbox, method: str
 ) -> None:
-    here = await _call(sandbox, "here", ASKS, name="double", n=4)
-    assert json.loads(here.text) == {"twice": 8}, here
-    there = await _call(sandbox, method, ASKS, n=5)
-    assert json.loads(there.text) == {"twice": 10}, there
+    async with AskServer(sandbox, ASKS):
+        here = await _call(sandbox, "here", name="double", n=4)
+        assert json.loads(here.text) == {"twice": 8}, here
+        there = await _call(sandbox, method, n=5)
+        assert json.loads(there.text) == {"twice": 10}, there
 
 
 async def test_a_failed_or_unserved_ask_fails_the_asker(sandbox: LocalSandbox) -> None:
-    failed = await _call(sandbox, "here", ASKS, name="broken", n=1)
-    assert failed.error and "ValueError: no 1" in failed.error
-    unserved = await _call(sandbox, "here", ASKS, name="triple", n=1)
-    assert unserved.error and "no caller took it" in unserved.error
+    async with AskServer(sandbox, ASKS):
+        failed = await _call(sandbox, "here", name="broken", n=1)
+        assert failed.error and "ValueError: no 1" in failed.error
+        unserved = await _call(sandbox, "here", name="triple", n=1)
+        assert unserved.error and "no caller took it" in unserved.error
+
+
+async def test_an_ask_between_calls_is_answered_while_served(sandbox: LocalSandbox) -> None:
+    answered = asyncio.Event()
+
+    async def noted(args: dict[str, Any]) -> dict[str, int]:
+        answered.set()
+        return await double(args)
+
+    async with AskServer(sandbox, {"double": noted}):
+        assert (await _call(sandbox, "ask_later", name="double", n=6)).text == "asking later"
+        await asyncio.wait_for(answered.wait(), 5)  # no call is running
+        later = await _call(sandbox, "asked_later")
+    assert json.loads(later.text) == {"twice": 12}, later
+
+
+async def test_closing_lets_a_taken_ask_finish_within_its_bound(sandbox: LocalSandbox) -> None:
+    started = asyncio.Event()
+
+    async def slow(args: dict[str, Any]) -> dict[str, int]:
+        started.set()
+        await asyncio.sleep(0.5)
+        return await double(args)
+
+    server = AskServer(sandbox, {"double": slow}, drain_s=5)
+    await server.start()
+    asking = asyncio.create_task(_call(sandbox, "here", name="double", n=7))
+    await asyncio.wait_for(started.wait(), 5)
+    await server.aclose()
+    assert json.loads((await asking).text) == {"twice": 14}
+
+
+async def test_closing_cancels_a_handler_past_its_bound(sandbox: LocalSandbox) -> None:
+    started, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def stuck(args: dict[str, Any]) -> None:
+        started.set()
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    before = asyncio.all_tasks()
+    server = AskServer(sandbox, {"double": stuck}, drain_s=0.2)
+    await server.start()
+    asking = asyncio.create_task(_call(sandbox, "here", name="double", n=1))
+    await asyncio.wait_for(started.wait(), 5)
+    began = time.monotonic()
+    await server.aclose()
+    assert time.monotonic() - began < 2
+    assert cancelled.is_set()
+    assert asyncio.all_tasks() - before == {asking}  # no poll or handler left behind
+    asking.cancel()
+
+
+async def test_closing_leaves_no_task_and_a_later_server_takes_the_asks(
+    sandbox: LocalSandbox,
+) -> None:
+    before = asyncio.all_tasks()
+    async with AskServer(sandbox, ASKS):
+        await asyncio.sleep(0.2)  # its poll is waiting at the host
+    assert asyncio.all_tasks() == before
+    # the closed server's poll took nothing: the next one gets the ask
+    async with AskServer(sandbox, ASKS):
+        again = await _call(sandbox, "here", name="double", n=3)
+    assert json.loads(again.text) == {"twice": 6}, again
 
 
 async def test_scripts_never_get_the_asks_address(sandbox: LocalSandbox) -> None:
-    seen = await _call(sandbox, "scripts_see", None)
+    seen = await _call(sandbox, "scripts_see")
     assert json.loads(seen.text) == []
 
 

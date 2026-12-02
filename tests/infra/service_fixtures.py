@@ -187,5 +187,22 @@ class Asker:
         )
         return done.stdout.strip() or done.stderr
 
+    def __init__(self) -> None:
+        self.later: asyncio.Task[object] | None = None
+
+    async def ask_later(self, name: str, n: int) -> str:
+        """Asks after this call has returned, as background work in a sandbox does."""
+
+        async def later() -> object:
+            await asyncio.sleep(0.2)
+            return await ask(name, {"n": n}, timeout_s=5)
+
+        self.later = asyncio.create_task(later())
+        return "asking later"
+
+    async def asked_later(self) -> str:
+        assert self.later is not None
+        return json.dumps(await self.later)
+
     async def scripts_see(self) -> list[str]:
         return sorted(name for name in script_env() if name.startswith("ACTANT_ASK"))

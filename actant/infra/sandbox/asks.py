@@ -8,14 +8,13 @@ under that name, where its keys are, and returns JSON::
     # in the sandbox: a service method, a thread it started, a subprocess of either
     masks = await ask("segment", {"image_b64": ...})
 
-    # the caller: serves asks while its calls run
-    runner = SandboxRunner("tools", asks={"segment": segment})
+    # the caller: serves asks for as long as it holds the sandbox
+    async with AskServer(sandbox, {"segment": segment}):
+        await runner.call("detect", {...}, key=key, sandbox=sandbox)
 
-The host relays them. A caller serves asks while each of its calls runs
-(``SandboxRunner(asks=...)``, ``RemoteRunner``, ``call_host``) or while a block runs
-(:func:`serving`); callers in one process share one poll per host and handlers. Each ask goes
-to one caller serving its name; one no caller answers within its ``timeout_s`` fails, so an
-ask made with no call running waits for the next.
+The host relays them. An :class:`AskServer` polls the host while it is open and answers
+what it takes, whether or not a call is running. Each ask goes to one server serving its
+name; one no server answers within its ``timeout_s`` fails.
 
 The sandbox reaches the host at ``ACTANT_ASK_URL`` with ``ACTANT_ASK_TOKEN``, which the host
 sets in its own environment once it listens: its services, their worker processes and their
@@ -30,18 +29,14 @@ what the sandbox sent.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import os
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Mapping
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Self
 from weakref import WeakKeyDictionary
 
-from pydantic import ValidationError
-
-from actant.infra.sandbox.base import Endpoint
+from actant.infra.sandbox.base import Endpoint, Sandbox
 from actant.infra.sandbox.protocol import Ask, AskAnswer, Asks, AsksRequest, Header, Route
 
 if TYPE_CHECKING:
@@ -61,6 +56,8 @@ SLACK_S = 30.0
 POLL_WAIT_S = 20.0
 #: The longest pause between polls that failed.
 POLL_BACKOFF_S = 30.0
+#: How long a closing :class:`AskServer` lets the asks it took finish and be answered.
+DRAIN_S = 30.0
 
 #: Runs one ask: its ``args``, and the JSON value to answer with.
 AskHandler = Callable[[dict[str, Any]], Awaitable[Any]]
@@ -142,97 +139,111 @@ def ask_sync(
 # --- the caller's side ---------------------------------------------------------------------
 
 
-@dataclass
-class _Poll:
-    """One poll of a host for some handlers' asks, shared by the blocks serving them."""
+class AskServer:
+    """Answers the asks of one sandbox named in ``handlers``, from :meth:`start` (or entering
+    ``async with``) until :meth:`aclose`: one poll loop, and a task per ask it was handed.
 
-    endpoint: Endpoint
-    handlers: Mapping[str, AskHandler]
-    users: int = 0
-    task: asyncio.Task[None] | None = None
+    ``target`` is the sandbox (its endpoint refreshed when the host rejects the old one) or
+    a host's :class:`Endpoint`. Hold one for as long as the sandbox is yours, so asks made
+    between calls, or by work the sandbox runs in the background, are answered too. Several
+    servers may serve one sandbox; each ask goes to one serving its name.
 
+    Closing stops polling, gives the asks already taken ``drain_s`` to be answered, then
+    cancels what is left (their askers time out)."""
 
-_polls: dict[tuple[asyncio.AbstractEventLoop, str, tuple[tuple[str, str], ...], int], _Poll] = {}
-#: Polls finishing and handlers answering: each runs to its end after its block has.
-_answering: set[asyncio.Task[None]] = set()
+    def __init__(
+        self,
+        target: Sandbox | Endpoint,
+        handlers: Mapping[str, AskHandler],
+        *,
+        drain_s: float = DRAIN_S,
+    ) -> None:
+        import httpx
 
+        if not handlers:
+            raise ValueError("AskServer needs at least one handler")
+        self.target = target
+        self.handlers = dict(handlers)
+        self.drain_s = drain_s
+        self._poll: asyncio.Task[None] | None = None
+        self._answering: set[asyncio.Task[None]] = set()
+        self._http = httpx.AsyncClient(trust_env=False)
 
-@contextlib.asynccontextmanager
-async def serving(endpoint: Endpoint, handlers: Mapping[str, AskHandler]) -> AsyncIterator[None]:
-    """Answer the asks of the host at ``endpoint`` named in ``handlers`` while the block
-    runs. The poll out when it ends is let finish, never cancelled: the host may already
-    have handed it asks, which are answered."""
-    if not handlers:
-        yield
-        return
-    slot = (
-        asyncio.get_running_loop(),
-        endpoint.url,
-        tuple(sorted(endpoint.headers.items())),
-        id(handlers),
-    )
-    poll = _polls.get(slot)
-    if poll is None:
-        poll = _polls[slot] = _Poll(endpoint, handlers)
-        poll.task = asyncio.create_task(_poll(poll))
-        _answering.add(poll.task)
-        poll.task.add_done_callback(_answering.discard)
-    poll.users += 1
-    try:
-        yield
-    finally:
-        poll.users -= 1
-        if poll.users == 0:
-            del _polls[slot]
+    async def __aenter__(self) -> Self:
+        await self.start()
+        return self
 
+    async def __aexit__(self, *exc: object) -> None:
+        await self.aclose()
 
-async def _poll(poll: _Poll) -> None:
-    """Poll while a block serves; the last poll's asks are answered too."""
-    import httpx
+    async def start(self) -> None:
+        if self._poll is not None or self._http.is_closed:
+            raise RuntimeError("an AskServer starts once")
+        endpoint = await self._endpoint(refresh=False)
+        self._poll = asyncio.create_task(self._polling(endpoint))
 
-    url = poll.endpoint.url.rstrip("/")
-    headers = {Header.CONTENT_TYPE: "application/json", **poll.endpoint.headers}
-    body = AsksRequest(names=sorted(poll.handlers), wait_s=POLL_WAIT_S).model_dump_json()
-    failures = 0
-    while poll.users:
-        try:
-            response = await _client().post(
-                url + Route.ASKS, content=body, headers=headers, timeout=POLL_WAIT_S + SLACK_S
-            )
-            if response.status_code != HTTPStatus.OK:
-                raise ValueError(f"HTTP {response.status_code}: {response.content[-500:]!r}")
-            taken = Asks.model_validate_json(response.content).asks
-        except (httpx.HTTPError, OSError, ValueError, ValidationError) as error:
-            failures += 1
-            if poll.users:  # else the host closed under the last poll: nothing is lost
-                logger.warning("polling %s for asks failed (%d): %s", url, failures, error)
-            await asyncio.sleep(min(POLL_BACKOFF_S, 2.0**failures))
-            continue
+    async def aclose(self) -> None:
+        poll, self._poll = self._poll, None
+        if poll is not None:
+            # the host hands nothing to a poll whose connection closed (Host.take)
+            poll.cancel()
+            await asyncio.gather(poll, return_exceptions=True)
+        if self._answering:
+            _, late = await asyncio.wait(self._answering, timeout=self.drain_s)
+            for task in late:
+                task.cancel()
+            await asyncio.gather(*late, return_exceptions=True)
+        await self._http.aclose()
+
+    async def _endpoint(self, *, refresh: bool) -> Endpoint:
+        if isinstance(self.target, Endpoint):
+            return self.target
+        endpoint = await self.target.endpoint(refresh=refresh)
+        if endpoint is None:
+            raise ValueError(f"sandbox {self.target.id} serves no services, so takes no asks")
+        return endpoint
+
+    async def _polling(self, endpoint: Endpoint) -> None:
+        body = AsksRequest(names=sorted(self.handlers), wait_s=POLL_WAIT_S).model_dump_json()
         failures = 0
-        for one in taken:
-            task = asyncio.create_task(_run(url, headers, poll.handlers, one))
-            _answering.add(task)
-            task.add_done_callback(_answering.discard)
+        while True:
+            url = endpoint.url.rstrip("/")
+            headers = {Header.CONTENT_TYPE: "application/json", **endpoint.headers}
+            try:
+                response = await self._http.post(
+                    url + Route.ASKS, content=body, headers=headers, timeout=POLL_WAIT_S + SLACK_S
+                )
+                if response.status_code == HTTPStatus.UNAUTHORIZED:
+                    endpoint = await self._endpoint(refresh=True)
+                if response.status_code != HTTPStatus.OK:
+                    raise ValueError(f"HTTP {response.status_code}: {response.content[-500:]!r}")
+                taken = Asks.model_validate_json(response.content).asks
+            except Exception as error:  # noqa: BLE001 -- a failed poll backs off, never ends serving
+                failures += 1
+                logger.warning("polling %s for asks failed (%d): %s", url, failures, error)
+                await asyncio.sleep(min(POLL_BACKOFF_S, 2.0**failures))
+                continue
+            failures = 0
+            for one in taken:
+                task = asyncio.create_task(self._run(url, headers, one))
+                self._answering.add(task)
+                task.add_done_callback(self._answering.discard)
 
+    async def _run(self, url: str, headers: Mapping[str, str], one: Ask) -> None:
+        import httpx
 
-async def _run(
-    url: str, headers: Mapping[str, str], handlers: Mapping[str, AskHandler], one: Ask
-) -> None:
-    import httpx
-
-    handler = handlers.get(one.name)
-    try:
-        if handler is None:
-            raise LookupError(f"this caller serves no ask {one.name!r}")
-        answer = AskAnswer(ask_id=one.ask_id, value=await handler(one.args))
-        body = answer.model_dump_json()
-    except Exception as error:  # noqa: BLE001 -- the asker gets the failure, the poll goes on
-        body = AskAnswer(
-            ask_id=one.ask_id, error=f"{type(error).__name__}: {error}"
-        ).model_dump_json()
-    try:
-        await _client().post(
-            url + Route.ANSWER, content=body, headers=dict(headers), timeout=SLACK_S
-        )
-    except (httpx.HTTPError, OSError) as error:  # the asker times out instead
-        logger.warning("answering ask %s (%s) failed: %s", one.ask_id, one.name, error)
+        handler = self.handlers.get(one.name)
+        try:
+            if handler is None:
+                raise LookupError(f"this caller serves no ask {one.name!r}")
+            body = AskAnswer(ask_id=one.ask_id, value=await handler(one.args)).model_dump_json()
+        except Exception as error:  # noqa: BLE001 -- the asker gets the failure, serving goes on
+            body = AskAnswer(
+                ask_id=one.ask_id, error=f"{type(error).__name__}: {error}"
+            ).model_dump_json()
+        try:
+            await self._http.post(
+                url + Route.ANSWER, content=body, headers=dict(headers), timeout=SLACK_S
+            )
+        except (httpx.HTTPError, OSError) as error:  # the asker times out instead
+            logger.warning("answering ask %s (%s) failed: %s", one.ask_id, one.name, error)
